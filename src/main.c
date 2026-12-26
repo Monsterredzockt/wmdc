@@ -80,7 +80,7 @@ static void on_close_window(WMWidget *w, void *data) {
     (void)w;
     AppState *app = data;
     xrandr_free_layout(&app->layout);
-    WMBreakMainLoop(app->scr);
+    exit(0);
 }
 
 int main(int argc, char **argv) {
