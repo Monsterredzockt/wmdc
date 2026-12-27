@@ -1,2 +1,2 @@
-# wmdmanager
-wmdmanager is short for WindowMaker DisplayManager. This tool helps you to manage a multi screen setup in a gui program instead of the cmd.
+# wmdconfigurator
+The Windowmaker display configurator is a GUI app for the window maker  to set up one or multiple screens way easier.
