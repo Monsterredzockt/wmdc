@@ -4,6 +4,7 @@
 
 #include <WINGs/WINGs.h>
 #include <X11/Xlib.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,9 +26,21 @@ typedef struct {
     WMTextField *pos_y_field;
 
     int selected_row;
+
+    DisplayLayout initial_layout;
+    bool has_initial_layout;
+
+    DisplayApplyConfig rollback_cfg;
+    bool rollback_pending;
+    int rollback_seconds_left;
+    WMHandlerID rollback_timer;
+
+    WMWindow *rollback_win;
+    WMLabel *rollback_label;
 } AppState;
 
 static void on_monitor_selected(WMWidget *w, void *data);
+static void refresh_monitor_list(AppState *app, int preferred_row);
 
 static void set_status(AppState *app, const char *msg) {
     if (app->status_label) {
@@ -90,6 +103,123 @@ static void populate_controls_for_monitor(AppState *app, const MonitorInfo *m) {
 
     snprintf(buf, sizeof(buf), "%d", m->y);
     WMSetTextFieldText(app->pos_y_field, buf);
+}
+
+static void build_config_from_monitor(const MonitorInfo *m, DisplayApplyConfig *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    snprintf(cfg->output, sizeof(cfg->output), "%s", m->name);
+    cfg->enabled = m->enabled;
+    cfg->primary = m->primary;
+    cfg->pos_x = m->x;
+    cfg->pos_y = m->y;
+
+    for (int i = 0; i < m->mode_count; i++) {
+        if (m->modes[i].is_current) {
+            snprintf(cfg->mode, sizeof(cfg->mode), "%s", m->modes[i].name);
+            cfg->rate_hz = m->modes[i].refresh_hz;
+            break;
+        }
+    }
+}
+
+static void close_rollback_dialog(AppState *app) {
+    if (app->rollback_timer) {
+        WMDeleteTimerHandler(app->rollback_timer);
+        app->rollback_timer = NULL;
+    }
+    if (app->rollback_win) {
+        WMUnmapWidget(app->rollback_win);
+        WMDestroyWidget(app->rollback_win);
+        app->rollback_win = NULL;
+        app->rollback_label = NULL;
+    }
+    app->rollback_pending = false;
+}
+
+static void perform_rollback(AppState *app) {
+    close_rollback_dialog(app);
+    if (xrandr_apply_config(&app->rollback_cfg) == 0) {
+        refresh_monitor_list(app, app->selected_row);
+        set_status(app, "Status: Rollback ausgeführt.");
+    } else {
+        set_status(app, "Status: Rollback fehlgeschlagen.");
+    }
+}
+
+static void on_rollback_keep(WMWidget *w, void *data) {
+    (void)w;
+    AppState *app = data;
+    close_rollback_dialog(app);
+    set_status(app, "Status: Änderungen beibehalten.");
+}
+
+static void on_rollback_revert(WMWidget *w, void *data) {
+    (void)w;
+    AppState *app = data;
+    perform_rollback(app);
+}
+
+static void on_rollback_tick(void *data) {
+    AppState *app = data;
+    if (!app || !app->rollback_pending) {
+        return;
+    }
+
+    app->rollback_timer = NULL;
+    app->rollback_seconds_left--;
+    if (app->rollback_seconds_left <= 0) {
+        perform_rollback(app);
+        return;
+    }
+
+    if (app->rollback_label) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "Änderungen beibehalten?\nAutomatischer Rollback in %ds.",
+                 app->rollback_seconds_left);
+        WMSetLabelText(app->rollback_label, msg);
+    }
+
+    app->rollback_timer = WMAddTimerHandler(1000, on_rollback_tick, app);
+}
+
+static void start_rollback_dialog(AppState *app, int seconds) {
+    close_rollback_dialog(app);
+
+    app->rollback_pending = true;
+    app->rollback_seconds_left = seconds;
+
+    app->rollback_win = WMCreateWindow(app->scr, "rollbackDialog");
+    WMSetWindowTitle(app->rollback_win, "Anzeige bestätigen");
+    WMResizeWidget(app->rollback_win, 340, 140);
+
+    app->rollback_label = WMCreateLabel(app->rollback_win);
+    WMMoveWidget(app->rollback_label, 16, 18);
+    WMResizeWidget(app->rollback_label, 308, 56);
+
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "Änderungen beibehalten?\nAutomatischer Rollback in %ds.",
+             app->rollback_seconds_left);
+    WMSetLabelText(app->rollback_label, msg);
+
+    WMButton *keep_btn = WMCreateCommandButton(app->rollback_win);
+    WMMoveWidget(keep_btn, 16, 90);
+    WMResizeWidget(keep_btn, 140, 30);
+    WMSetButtonText(keep_btn, "Beibehalten");
+    WMSetButtonAction(keep_btn, on_rollback_keep, app);
+
+    WMButton *revert_btn = WMCreateCommandButton(app->rollback_win);
+    WMMoveWidget(revert_btn, 184, 90);
+    WMResizeWidget(revert_btn, 140, 30);
+    WMSetButtonText(revert_btn, "Verwerfen");
+    WMSetButtonAction(revert_btn, on_rollback_revert, app);
+
+    WMRealizeWidget(app->rollback_win);
+    WMMapSubwidgets(app->rollback_win);
+    WMMapWidget(app->rollback_win);
+
+    app->rollback_timer = WMAddTimerHandler(1000, on_rollback_tick, app);
 }
 
 static void on_canvas_monitor_changed(int monitor_index, int new_x, int new_y, void *userdata) {
@@ -160,6 +290,11 @@ static void refresh_monitor_list(AppState *app, int preferred_row) {
         return;
     }
 
+    if (!app->has_initial_layout && app->layout.count > 0) {
+        app->initial_layout = app->layout;
+        app->has_initial_layout = true;
+    }
+
     if (app->layout.count == 0) {
         WMSetLabelText(app->detail_label, "Keine Monitore gefunden.");
         return;
@@ -191,6 +326,23 @@ static void on_refresh_clicked(WMWidget *w, void *data) {
     set_status(app, "Status: neu geladen.");
 }
 
+static void on_default_clicked(WMWidget *w, void *data) {
+    (void)w;
+    AppState *app = data;
+    if (!app->has_initial_layout || app->selected_row < 0 || app->selected_row >= app->initial_layout.count) {
+        set_status(app, "Status: kein Start-Snapshot verfügbar.");
+        return;
+    }
+
+    const MonitorInfo *init_m = &app->initial_layout.monitors[app->selected_row];
+    app->layout.monitors[app->selected_row] = *init_m;
+    populate_controls_for_monitor(app, init_m);
+    if (app->canvas) {
+        layout_canvas_set_layout(app->canvas, &app->layout, app->selected_row);
+    }
+    set_status(app, "Status: Default geladen (noch nicht angewendet).");
+}
+
 static void on_apply_clicked(WMWidget *w, void *data) {
     (void)w;
     AppState *app = data;
@@ -200,6 +352,8 @@ static void on_apply_clicked(WMWidget *w, void *data) {
     }
 
     const MonitorInfo *m = &app->layout.monitors[app->selected_row];
+    build_config_from_monitor(m, &app->rollback_cfg);
+
     DisplayApplyConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     snprintf(cfg.output, sizeof(cfg.output), "%s", m->name);
@@ -235,7 +389,8 @@ static void on_apply_clicked(WMWidget *w, void *data) {
 
     if (xrandr_apply_config(&cfg) == 0) {
         refresh_monitor_list(app, app->selected_row);
-        set_status(app, "Status: Einstellungen angewendet.");
+        set_status(app, "Status: angewendet – bitte bestätigen.");
+        start_rollback_dialog(app, 12);
     } else {
         set_status(app, "Status: xrandr fehlgeschlagen (Mode/Rate/Pos prüfen).");
     }
@@ -244,6 +399,7 @@ static void on_apply_clicked(WMWidget *w, void *data) {
 static void on_close_window(WMWidget *w, void *data) {
     (void)w;
     AppState *app = data;
+    close_rollback_dialog(app);
     if (app->canvas) {
         layout_canvas_destroy(app->canvas);
         app->canvas = NULL;
@@ -333,6 +489,12 @@ int main(int argc, char **argv) {
     WMSetButtonText(refresh_btn, "Neu laden");
     WMSetButtonAction(refresh_btn, on_refresh_clicked, &app);
 
+    WMButton *default_btn = WMCreateCommandButton(win);
+    WMMoveWidget(default_btn, 136, 274);
+    WMResizeWidget(default_btn, 100, 28);
+    WMSetButtonText(default_btn, "Default");
+    WMSetButtonAction(default_btn, on_default_clicked, &app);
+
     WMButton *apply_btn = WMCreateCommandButton(win);
     WMMoveWidget(apply_btn, 454, 274);
     WMResizeWidget(apply_btn, 110, 28);
@@ -356,6 +518,7 @@ int main(int argc, char **argv) {
 
     WMScreenMainLoop(app.scr);
 
+    close_rollback_dialog(&app);
     if (app.canvas) {
         layout_canvas_destroy(app.canvas);
         app.canvas = NULL;
