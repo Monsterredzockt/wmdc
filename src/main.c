@@ -1,3 +1,5 @@
+#include "layout_canvas.h"
+#include "xrandr_apply.h"
 #include "xrandr_parser.h"
 
 #include <WINGs/WINGs.h>
@@ -8,12 +10,148 @@
 
 typedef struct {
     DisplayLayout layout;
+    WMScreen *scr;
+    LayoutCanvas *canvas;
+
     WMList *monitor_list;
     WMLabel *detail_label;
-    WMScreen *scr;
+    WMLabel *status_label;
+
+    WMButton *enabled_chk;
+    WMButton *primary_chk;
+    WMPopUpButton *mode_popup;
+    WMTextField *rate_field;
+    WMTextField *pos_x_field;
+    WMTextField *pos_y_field;
+
+    int selected_row;
 } AppState;
 
-static void refresh_monitor_list(AppState *app) {
+static void on_monitor_selected(WMWidget *w, void *data);
+
+static void set_status(AppState *app, const char *msg) {
+    if (app->status_label) {
+        WMSetLabelText(app->status_label, msg);
+    }
+}
+
+static bool mode_already_in_popup(WMPopUpButton *popup, const char *mode_name) {
+    int count = WMGetPopUpButtonNumberOfItems(popup);
+    for (int i = 0; i < count; i++) {
+        char *item = WMGetPopUpButtonItem(popup, i);
+        if (item && strcmp(item, mode_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void populate_controls_for_monitor(AppState *app, const MonitorInfo *m) {
+    WMSetButtonSelected(app->enabled_chk, m->enabled ? 1 : 0);
+    WMSetButtonSelected(app->primary_chk, m->primary ? 1 : 0);
+
+    while (WMGetPopUpButtonNumberOfItems(app->mode_popup) > 0) {
+        WMRemovePopUpButtonItem(app->mode_popup, 0);
+    }
+
+    int selected_idx = 0;
+    for (int i = 0; i < m->mode_count; i++) {
+        const DisplayMode *mode = &m->modes[i];
+        if (mode->name[0] == '\0' || mode_already_in_popup(app->mode_popup, mode->name)) {
+            continue;
+        }
+        WMAddPopUpButtonItem(app->mode_popup, mode->name);
+        if (mode->is_current) {
+            selected_idx = WMGetPopUpButtonNumberOfItems(app->mode_popup) - 1;
+        }
+    }
+
+    if (WMGetPopUpButtonNumberOfItems(app->mode_popup) > 0) {
+        WMSetPopUpButtonSelectedItem(app->mode_popup, selected_idx);
+    }
+
+    char buf[64];
+    double rate = 0.0;
+    for (int i = 0; i < m->mode_count; i++) {
+        if (m->modes[i].is_current && m->modes[i].refresh_hz > 0.0) {
+            rate = m->modes[i].refresh_hz;
+            break;
+        }
+    }
+    if (rate > 0.0) {
+        snprintf(buf, sizeof(buf), "%.2f", rate);
+    } else {
+        buf[0] = '\0';
+    }
+    WMSetTextFieldText(app->rate_field, buf);
+
+    snprintf(buf, sizeof(buf), "%d", m->x);
+    WMSetTextFieldText(app->pos_x_field, buf);
+
+    snprintf(buf, sizeof(buf), "%d", m->y);
+    WMSetTextFieldText(app->pos_y_field, buf);
+}
+
+static void on_canvas_monitor_changed(int monitor_index, int new_x, int new_y, void *userdata) {
+    AppState *app = userdata;
+    if (!app || monitor_index < 0 || monitor_index >= app->layout.count) {
+        return;
+    }
+
+    app->layout.monitors[monitor_index].x = new_x;
+    app->layout.monitors[monitor_index].y = new_y;
+
+    if (app->selected_row != monitor_index) {
+        app->selected_row = monitor_index;
+        WMSelectListItem(app->monitor_list, monitor_index);
+        on_monitor_selected(NULL, app);
+    }
+
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", new_x);
+    WMSetTextFieldText(app->pos_x_field, buf);
+
+    snprintf(buf, sizeof(buf), "%d", new_y);
+    WMSetTextFieldText(app->pos_y_field, buf);
+}
+
+static void on_monitor_selected(WMWidget *w, void *data) {
+    (void)w;
+    AppState *app = data;
+    int row = WMGetListSelectedItemRow(app->monitor_list);
+    if (row < 0 || row >= app->layout.count) {
+        app->selected_row = -1;
+        return;
+    }
+    app->selected_row = row;
+
+    const MonitorInfo *m = &app->layout.monitors[row];
+    char info[512];
+    if (!m->connected) {
+        snprintf(info, sizeof(info),
+                 "Monitor: %s\nStatus: getrennt\nModi: %d",
+                 m->name, m->mode_count);
+    } else if (!m->enabled) {
+        snprintf(info, sizeof(info),
+                 "Monitor: %s\nStatus: verbunden (aus)\nModi: %d",
+                 m->name, m->mode_count);
+    } else {
+        snprintf(info, sizeof(info),
+                 "Monitor: %s%s\nStatus: aktiv\nGeometrie: %dx%d+%d+%d\nModi: %d",
+                 m->name,
+                 m->primary ? " [primary]" : "",
+                 m->width, m->height, m->x, m->y,
+                 m->mode_count);
+    }
+    WMSetLabelText(app->detail_label, info);
+    populate_controls_for_monitor(app, m);
+
+    if (app->canvas) {
+        layout_canvas_set_selected(app->canvas, row);
+    }
+}
+
+static void refresh_monitor_list(AppState *app, int preferred_row) {
     xrandr_free_layout(&app->layout);
     WMClearList(app->monitor_list);
 
@@ -37,48 +175,79 @@ static void refresh_monitor_list(AppState *app) {
         WMAddListItem(app->monitor_list, entry);
     }
 
-    WMSelectListItem(app->monitor_list, 0);
-}
+    int row = (preferred_row >= 0 && preferred_row < app->layout.count) ? preferred_row : 0;
+    WMSelectListItem(app->monitor_list, row);
+    on_monitor_selected(NULL, app);
 
-static void on_monitor_selected(WMWidget *w, void *data) {
-    (void)w;
-    AppState *app = data;
-    int row = WMGetListSelectedItemRow(app->monitor_list);
-    if (row < 0 || row >= app->layout.count) {
-        return;
+    if (app->canvas) {
+        layout_canvas_set_layout(app->canvas, &app->layout, app->selected_row);
     }
-
-    const MonitorInfo *m = &app->layout.monitors[row];
-    char info[512];
-    if (!m->connected) {
-        snprintf(info, sizeof(info),
-                 "Monitor: %s\nStatus: getrennt\nModi: %d",
-                 m->name, m->mode_count);
-    } else if (!m->enabled) {
-        snprintf(info, sizeof(info),
-                 "Monitor: %s\nStatus: verbunden (deaktiviert)\nModi: %d",
-                 m->name, m->mode_count);
-    } else {
-        snprintf(info, sizeof(info),
-                 "Monitor: %s%s\nStatus: aktiv\nGeometrie: %dx%d+%d+%d\nModi: %d",
-                 m->name,
-                 m->primary ? " [primary]" : "",
-                 m->width, m->height, m->x, m->y,
-                 m->mode_count);
-    }
-    WMSetLabelText(app->detail_label, info);
 }
 
 static void on_refresh_clicked(WMWidget *w, void *data) {
     (void)w;
     AppState *app = data;
-    refresh_monitor_list(app);
-    on_monitor_selected(NULL, app);
+    refresh_monitor_list(app, app->selected_row);
+    set_status(app, "Status: neu geladen.");
+}
+
+static void on_apply_clicked(WMWidget *w, void *data) {
+    (void)w;
+    AppState *app = data;
+    if (app->selected_row < 0 || app->selected_row >= app->layout.count) {
+        set_status(app, "Status: kein Monitor ausgewählt.");
+        return;
+    }
+
+    const MonitorInfo *m = &app->layout.monitors[app->selected_row];
+    DisplayApplyConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.output, sizeof(cfg.output), "%s", m->name);
+    cfg.enabled = (WMGetButtonSelected(app->enabled_chk) != 0);
+    cfg.primary = (WMGetButtonSelected(app->primary_chk) != 0);
+
+    int mode_idx = WMGetPopUpButtonSelectedItem(app->mode_popup);
+    if (mode_idx >= 0) {
+        char *mode_item = WMGetPopUpButtonItem(app->mode_popup, mode_idx);
+        if (mode_item) {
+            snprintf(cfg.mode, sizeof(cfg.mode), "%s", mode_item);
+        }
+    }
+
+    char *rate_txt = WMGetTextFieldText(app->rate_field);
+    if (rate_txt && rate_txt[0] != '\0') {
+        cfg.rate_hz = atof(rate_txt);
+    }
+    if (rate_txt) {
+        wfree(rate_txt);
+    }
+
+    char *x_txt = WMGetTextFieldText(app->pos_x_field);
+    char *y_txt = WMGetTextFieldText(app->pos_y_field);
+    cfg.pos_x = x_txt ? atoi(x_txt) : 0;
+    cfg.pos_y = y_txt ? atoi(y_txt) : 0;
+    if (x_txt) {
+        wfree(x_txt);
+    }
+    if (y_txt) {
+        wfree(y_txt);
+    }
+
+    if (xrandr_apply_config(&cfg) == 0) {
+        refresh_monitor_list(app, app->selected_row);
+        set_status(app, "Status: Einstellungen angewendet.");
+    } else {
+        set_status(app, "Status: xrandr fehlgeschlagen (Mode/Rate/Pos prüfen).");
+    }
 }
 
 static void on_close_window(WMWidget *w, void *data) {
     (void)w;
     AppState *app = data;
+    if (app->canvas) {
+        layout_canvas_destroy(app->canvas);
+        app->canvas = NULL;
+    }
     xrandr_free_layout(&app->layout);
     exit(0);
 }
@@ -94,43 +263,103 @@ int main(int argc, char **argv) {
 
     AppState app;
     memset(&app, 0, sizeof(app));
+    app.selected_row = -1;
     app.scr = WMCreateScreen(dpy, DefaultScreen(dpy));
 
     WMWindow *win = WMCreateWindow(app.scr, "mainWindow");
     WMSetWindowTitle(win, "wmdconfigurator");
-    WMResizeWidget(win, 460, 260);
+    WMResizeWidget(win, 580, 490);
     WMSetWindowCloseAction(win, on_close_window, &app);
 
     WMLabel *header = WMCreateLabel(win);
-    WMMoveWidget(header, 16, 14);
-    WMResizeWidget(header, 428, 22);
-    WMSetLabelText(header, "Erkannte Outputs (xrandr)");
+    WMMoveWidget(header, 16, 12);
+    WMResizeWidget(header, 220, 22);
+    WMSetLabelText(header, "Outputs");
 
     app.monitor_list = WMCreateList(win);
-    WMMoveWidget(app.monitor_list, 16, 44);
-    WMResizeWidget(app.monitor_list, 200, 160);
+    WMMoveWidget(app.monitor_list, 16, 38);
+    WMResizeWidget(app.monitor_list, 220, 220);
     WMSetListAction(app.monitor_list, on_monitor_selected, &app);
 
     app.detail_label = WMCreateLabel(win);
-    WMMoveWidget(app.detail_label, 232, 44);
-    WMResizeWidget(app.detail_label, 212, 160);
+    WMMoveWidget(app.detail_label, 252, 38);
+    WMResizeWidget(app.detail_label, 312, 92);
     WMSetLabelText(app.detail_label, "Lade Monitore...");
 
+    app.enabled_chk = WMCreateSwitchButton(win);
+    WMMoveWidget(app.enabled_chk, 252, 138);
+    WMResizeWidget(app.enabled_chk, 110, 24);
+    WMSetButtonText(app.enabled_chk, "Aktiv");
+
+    app.primary_chk = WMCreateSwitchButton(win);
+    WMMoveWidget(app.primary_chk, 376, 138);
+    WMResizeWidget(app.primary_chk, 130, 24);
+    WMSetButtonText(app.primary_chk, "Primär");
+
+    WMLabel *mode_lbl = WMCreateLabel(win);
+    WMMoveWidget(mode_lbl, 252, 172);
+    WMResizeWidget(mode_lbl, 80, 22);
+    WMSetLabelText(mode_lbl, "Auflösung:");
+
+    app.mode_popup = WMCreatePopUpButton(win);
+    WMMoveWidget(app.mode_popup, 336, 170);
+    WMResizeWidget(app.mode_popup, 160, 26);
+
+    WMLabel *rate_lbl = WMCreateLabel(win);
+    WMMoveWidget(rate_lbl, 252, 206);
+    WMResizeWidget(rate_lbl, 80, 22);
+    WMSetLabelText(rate_lbl, "Rate (Hz):");
+
+    app.rate_field = WMCreateTextField(win);
+    WMMoveWidget(app.rate_field, 336, 204);
+    WMResizeWidget(app.rate_field, 90, 24);
+
+    WMLabel *pos_lbl = WMCreateLabel(win);
+    WMMoveWidget(pos_lbl, 252, 238);
+    WMResizeWidget(pos_lbl, 80, 22);
+    WMSetLabelText(pos_lbl, "Pos X / Y:");
+
+    app.pos_x_field = WMCreateTextField(win);
+    WMMoveWidget(app.pos_x_field, 336, 236);
+    WMResizeWidget(app.pos_x_field, 72, 24);
+
+    app.pos_y_field = WMCreateTextField(win);
+    WMMoveWidget(app.pos_y_field, 416, 236);
+    WMResizeWidget(app.pos_y_field, 72, 24);
+
     WMButton *refresh_btn = WMCreateCommandButton(win);
-    WMMoveWidget(refresh_btn, 16, 216);
+    WMMoveWidget(refresh_btn, 16, 274);
     WMResizeWidget(refresh_btn, 110, 28);
     WMSetButtonText(refresh_btn, "Neu laden");
     WMSetButtonAction(refresh_btn, on_refresh_clicked, &app);
 
+    WMButton *apply_btn = WMCreateCommandButton(win);
+    WMMoveWidget(apply_btn, 454, 274);
+    WMResizeWidget(apply_btn, 110, 28);
+    WMSetButtonText(apply_btn, "Anwenden");
+    WMSetButtonAction(apply_btn, on_apply_clicked, &app);
+
+    app.status_label = WMCreateLabel(win);
+    WMMoveWidget(app.status_label, 16, 454);
+    WMResizeWidget(app.status_label, 548, 24);
+    WMSetLabelText(app.status_label, "Status: bereit.");
+
+    app.canvas = layout_canvas_create(app.scr, win, 16, 316, 548, 128);
+    layout_canvas_set_on_change(app.canvas, on_canvas_monitor_changed, &app);
+
     WMRealizeWidget(win);
+    layout_canvas_realize(app.canvas);
     WMMapSubwidgets(win);
     WMMapWidget(win);
 
-    refresh_monitor_list(&app);
-    on_monitor_selected(NULL, &app);
+    refresh_monitor_list(&app, 0);
 
     WMScreenMainLoop(app.scr);
 
+    if (app.canvas) {
+        layout_canvas_destroy(app.canvas);
+        app.canvas = NULL;
+    }
     xrandr_free_layout(&app.layout);
     return 0;
 }
