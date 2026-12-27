@@ -1,3 +1,4 @@
+#include "layout_canvas.h"
 #include "xrandr_apply.h"
 #include "xrandr_parser.h"
 
@@ -10,6 +11,7 @@
 typedef struct {
     DisplayLayout layout;
     WMScreen *scr;
+    LayoutCanvas *canvas;
 
     WMList *monitor_list;
     WMLabel *detail_label;
@@ -24,6 +26,8 @@ typedef struct {
 
     int selected_row;
 } AppState;
+
+static void on_monitor_selected(WMWidget *w, void *data);
 
 static void set_status(AppState *app, const char *msg) {
     if (app->status_label) {
@@ -88,6 +92,29 @@ static void populate_controls_for_monitor(AppState *app, const MonitorInfo *m) {
     WMSetTextFieldText(app->pos_y_field, buf);
 }
 
+static void on_canvas_monitor_changed(int monitor_index, int new_x, int new_y, void *userdata) {
+    AppState *app = userdata;
+    if (!app || monitor_index < 0 || monitor_index >= app->layout.count) {
+        return;
+    }
+
+    app->layout.monitors[monitor_index].x = new_x;
+    app->layout.monitors[monitor_index].y = new_y;
+
+    if (app->selected_row != monitor_index) {
+        app->selected_row = monitor_index;
+        WMSelectListItem(app->monitor_list, monitor_index);
+        on_monitor_selected(NULL, app);
+    }
+
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", new_x);
+    WMSetTextFieldText(app->pos_x_field, buf);
+
+    snprintf(buf, sizeof(buf), "%d", new_y);
+    WMSetTextFieldText(app->pos_y_field, buf);
+}
+
 static void on_monitor_selected(WMWidget *w, void *data) {
     (void)w;
     AppState *app = data;
@@ -118,6 +145,10 @@ static void on_monitor_selected(WMWidget *w, void *data) {
     }
     WMSetLabelText(app->detail_label, info);
     populate_controls_for_monitor(app, m);
+
+    if (app->canvas) {
+        layout_canvas_set_selected(app->canvas, row);
+    }
 }
 
 static void refresh_monitor_list(AppState *app, int preferred_row) {
@@ -147,6 +178,10 @@ static void refresh_monitor_list(AppState *app, int preferred_row) {
     int row = (preferred_row >= 0 && preferred_row < app->layout.count) ? preferred_row : 0;
     WMSelectListItem(app->monitor_list, row);
     on_monitor_selected(NULL, app);
+
+    if (app->canvas) {
+        layout_canvas_set_layout(app->canvas, &app->layout, app->selected_row);
+    }
 }
 
 static void on_refresh_clicked(WMWidget *w, void *data) {
@@ -171,9 +206,12 @@ static void on_apply_clicked(WMWidget *w, void *data) {
     cfg.enabled = (WMGetButtonSelected(app->enabled_chk) != 0);
     cfg.primary = (WMGetButtonSelected(app->primary_chk) != 0);
 
-    char *mode_item = WMGetPopUpButtonItem(app->mode_popup, WMGetPopUpButtonSelectedItem(app->mode_popup));
-    if (mode_item) {
-        snprintf(cfg.mode, sizeof(cfg.mode), "%s", mode_item);
+    int mode_idx = WMGetPopUpButtonSelectedItem(app->mode_popup);
+    if (mode_idx >= 0) {
+        char *mode_item = WMGetPopUpButtonItem(app->mode_popup, mode_idx);
+        if (mode_item) {
+            snprintf(cfg.mode, sizeof(cfg.mode), "%s", mode_item);
+        }
     }
 
     char *rate_txt = WMGetTextFieldText(app->rate_field);
@@ -206,6 +244,10 @@ static void on_apply_clicked(WMWidget *w, void *data) {
 static void on_close_window(WMWidget *w, void *data) {
     (void)w;
     AppState *app = data;
+    if (app->canvas) {
+        layout_canvas_destroy(app->canvas);
+        app->canvas = NULL;
+    }
     xrandr_free_layout(&app->layout);
     exit(0);
 }
@@ -226,7 +268,7 @@ int main(int argc, char **argv) {
 
     WMWindow *win = WMCreateWindow(app.scr, "mainWindow");
     WMSetWindowTitle(win, "wmdconfigurator");
-    WMResizeWidget(win, 580, 350);
+    WMResizeWidget(win, 580, 490);
     WMSetWindowCloseAction(win, on_close_window, &app);
 
     WMLabel *header = WMCreateLabel(win);
@@ -298,11 +340,15 @@ int main(int argc, char **argv) {
     WMSetButtonAction(apply_btn, on_apply_clicked, &app);
 
     app.status_label = WMCreateLabel(win);
-    WMMoveWidget(app.status_label, 16, 312);
+    WMMoveWidget(app.status_label, 16, 454);
     WMResizeWidget(app.status_label, 548, 24);
     WMSetLabelText(app.status_label, "Status: bereit.");
 
+    app.canvas = layout_canvas_create(app.scr, win, 16, 316, 548, 128);
+    layout_canvas_set_on_change(app.canvas, on_canvas_monitor_changed, &app);
+
     WMRealizeWidget(win);
+    layout_canvas_realize(app.canvas);
     WMMapSubwidgets(win);
     WMMapWidget(win);
 
@@ -310,6 +356,10 @@ int main(int argc, char **argv) {
 
     WMScreenMainLoop(app.scr);
 
+    if (app.canvas) {
+        layout_canvas_destroy(app.canvas);
+        app.canvas = NULL;
+    }
     xrandr_free_layout(&app.layout);
     return 0;
 }

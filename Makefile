@@ -4,7 +4,7 @@ WING_CFLAGS := $(shell pkg-config --cflags WINGs 2>/dev/null)
 WING_LIBS   := $(shell pkg-config --libs WINGs 2>/dev/null)
 
 TARGET := wmdconfigurator
-SRCS   := src/main.c src/xrandr_parser.c src/xrandr_apply.c
+SRCS   := src/main.c src/xrandr_parser.c src/xrandr_apply.c src/layout_canvas.c
 OBJS   := $(SRCS:.c=.o)
 
 all: $(TARGET)
